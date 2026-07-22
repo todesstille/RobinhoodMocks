@@ -11,6 +11,8 @@ const ADMIN_SLOT =
 const UNISWAP_OWNER = "0x2BAD8182C09F50c8318d769245beA52C32Be46CD";
 const WETH_PROXY_ADMIN = "0xA3aCd31AFB851b4eb9DAd00f5204C01D924267df";
 const TOKEN_DESCRIPTOR_PROXY_ADMIN = "0x89473D1ff90a8cF9A81388e1c6e5aD393Ff0E894";
+const V4_POSITION_DESCRIPTOR_PROXY_ADMIN =
+  "0x525B4Bd46D3A33F16Ac815B4a303B3110fb9d10B";
 const WETH_L2_GATEWAY = "0x1D187C3E2dA52D72BC9C41e3AbA0fdFa6a7bF055";
 const WETH_L1_ADDRESS = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2";
 
@@ -64,6 +66,16 @@ async function deployUniswap() {
     ADMIN_SLOT,
     addressWord(TOKEN_DESCRIPTOR_PROXY_ADMIN),
   );
+  await setStorage(
+    ADDRESSES.uniswapV4PositionDescriptor,
+    IMPLEMENTATION_SLOT,
+    addressWord(ADDRESSES.uniswapV4PositionDescriptorImplementation),
+  );
+  await setStorage(
+    ADDRESSES.uniswapV4PositionDescriptor,
+    ADMIN_SLOT,
+    addressWord(V4_POSITION_DESCRIPTOR_PROXY_ADMIN),
+  );
 
   // Uniswap V2 constructor state. Pairs and allPairs remain intentionally empty.
   await setStorage(ADDRESSES.uniswapV2Factory, word(1), addressWord(UNISWAP_OWNER));
@@ -104,6 +116,26 @@ async function deployUniswap() {
 
   // SwapRouter02 uses this sentinel for exact-output swaps.
   await setStorage(ADDRESSES.swapRouter02, word(0), word(hre.ethers.MaxUint256));
+
+  // Uniswap V4 PoolManager constructor state. All pools, protocol fees and
+  // ERC6909 claims intentionally start empty; transient lock/delta state must
+  // also remain untouched and is reset by the EVM after every transaction.
+  await setStorage(ADDRESSES.uniswapV4PoolManager, word(0), addressWord(UNISWAP_OWNER));
+
+  // Solmate ERC721 metadata and the clean constructor value of nextTokenId for
+  // the V4 PositionManager. Owners, balances, approvals, nonces, subscribers,
+  // positions and pool-key mappings remain empty.
+  await setStorage(
+    ADDRESSES.uniswapV4PositionManager,
+    word(0),
+    "0x556e697377617020763420506f736974696f6e73204e46540000000000000030",
+  );
+  await setStorage(
+    ADDRESSES.uniswapV4PositionManager,
+    word(1),
+    "0x554e492d56342d504f534d000000000000000000000000000000000000000016",
+  );
+  await setStorage(ADDRESSES.uniswapV4PositionManager, word(8), word(1));
 
   // Initialize a clean canonical Robinhood WETH proxy without importing any
   // production balances, allowances, or total supply.

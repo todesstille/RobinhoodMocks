@@ -16,6 +16,13 @@ const addresses = {
   tokenDescriptor: "0x6f84dae9c064ff453e5c8af51efb819f8f610225",
   tokenDescriptorImplementation: "0x2bb4e3af3f07353a3e3c91126bd30654abf03369",
   nftDescriptorLibrary: "0x2e9d45bb7b30549f5216813ada9a6b7982c5b3ed",
+  permit2: "0x000000000022d473030f116ddee9f6b43ac78ba3",
+  universalRouter: "0x8876789976decbfcbbbe364623c63652db8c0904",
+  uniswapV4PoolManager: "0x8366a39cc670b4001a1121b8f6a443a643e40951",
+  uniswapV4StateView: "0xf3334192d15450cdd385c8b70e03f9a6bd9e673b",
+  uniswapV4PositionDescriptor: "0x9639443158e8c5efa35bd45287bf2effd3d8dc06",
+  uniswapV4PositionDescriptorImplementation: "0xc1514adf9caed7ab2cf2dd7b3225761df61f03a8",
+  uniswapV4PositionManager: "0x58daec3116aae6d93017baaea7749052e8a04fa7",
 };
 
 async function rpc(method, params) {
@@ -67,6 +74,7 @@ async function main() {
       addressSources: [
         "https://developers.uniswap.org/docs/protocols/v2/deployments",
         "https://developers.uniswap.org/docs/protocols/v3/deployments/v3-robinhood-chain-deployments",
+        "https://developers.uniswap.org/docs/protocols/v4/deployments",
         "https://docs.robinhood.com/chain/contracts/",
       ],
     },

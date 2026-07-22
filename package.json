@@ -2,7 +2,7 @@
   "name": "robinhood-uniswap-mock",
   "version": "1.0.0",
   "private": true,
-  "description": "Offline Hardhat mock of Uniswap V2 and V3 deployments on Robinhood Chain",
+  "description": "Offline Hardhat mock of Uniswap V2, V3, and V4 deployments on Robinhood Chain",
   "engines": {
     "node": ">=20"
   },

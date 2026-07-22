@@ -1,6 +1,6 @@
 # Robinhood Uniswap offline mock
 
-This Hardhat project reproduces the official Uniswap V2 and V3 deployments from
+This Hardhat project reproduces the official Uniswap V2, V3, and core V4 deployments from
 Robinhood Chain mainnet inside a clean local Hardhat network. Tests do not use a
 fork or make RPC calls.
 
@@ -17,8 +17,19 @@ and allowances are deliberately excluded.
 - Robinhood WETH proxy and `aeWETH` implementation
 - NonfungibleTokenPositionDescriptor proxy and implementation
 - NFTDescriptor linked library
+- Permit2
+- Universal Router, including its Uniswap V2 and V3 swap paths
+- Uniswap V4 PoolManager and StateView
+- Uniswap V4 PositionDescriptor proxy and implementation
+- Uniswap V4 PositionManager
 
-Universal Router and Permit2 are intentionally outside the current scope.
+V4 PoolManager tests deploy a temporary local `MockV4Router` only for direct
+swap coverage. Canonical liquidity positions use the injected PositionManager;
+the mock will be removed when Universal Router V4 swap coverage is included.
+
+Universal Router V4 commands are present in the injected production bytecode,
+and its PoolManager dependency is included. V4 swap command coverage and the
+production PositionManager liquidity path are deferred to the next V4 stage.
 
 ## Usage
 

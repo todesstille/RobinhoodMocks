@@ -13,21 +13,60 @@ const {
 const Q96 = 1n << 96n;
 const DEADLINE = hre.ethers.MaxUint256;
 const MAX_UINT128 = (1n << 128n) - 1n;
+const MIN_SQRT_RATIO = 4295128739n;
+const MAX_SQRT_RATIO = 1461446703485210103287273052203988822378723970342n;
+const EIP1967_IMPLEMENTATION_SLOT =
+  "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
+const EIP1967_ADMIN_SLOT =
+  "0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103";
+const V4_POSITION_DESCRIPTOR_PROXY_ADMIN = hre.ethers.getAddress(
+  "0x525b4bd46d3a33f16ac815b4a303b3110fb9d10b",
+);
+const UNIVERSAL_ROUTER_COMMANDS = {
+  V3_SWAP_EXACT_IN: "0x00",
+  V3_SWAP_EXACT_OUT: "0x01",
+  V2_SWAP_EXACT_IN: "0x08",
+  V2_SWAP_EXACT_OUT: "0x09",
+  WRAP_ETH: "0x0b",
+  UNWRAP_WETH: "0x0c",
+};
+const V4_POSITION_MANAGER_ACTIONS = {
+  DECREASE_LIQUIDITY: "0x01",
+  MINT_POSITION: "0x02",
+  BURN_POSITION: "0x03",
+  SETTLE_PAIR: "0x0d",
+  TAKE_PAIR: "0x11",
+};
+const V4_POOL_MANAGER = hre.ethers.getAddress(
+  "0x8366a39cc670b4001a1121b8f6a443a643e40951",
+);
+const V4_POSITION_MANAGER = hre.ethers.getAddress(
+  "0x58daec3116aae6d93017baaea7749052e8a04fa7",
+);
+const SPOKE_POOL = hre.ethers.getAddress("0x7332d11bd10d18a04b119cd4671a96f3148002c4");
 
 describe("Robinhood Uniswap offline mock", function () {
   let admin;
+  let spender;
   let factoryV2;
   let routerV2;
   let factoryV3;
   let nfpm;
   let swapRouter;
   let weth;
+  let permit2;
+  let universalRouter;
+  let poolManagerV4;
+  let stateViewV4;
+  let positionDescriptorV4;
+  let positionManagerV4;
+  let mockV4Router;
   let snapshot;
   let token0;
   let token1;
 
   before(async function () {
-    [admin] = await hre.ethers.getSigners();
+    [admin, spender] = await hre.ethers.getSigners();
     await deployUniswap();
 
     factoryV2 = await hre.ethers.getContractAt("IUniswapV2Factory", ADDRESSES.uniswapV2Factory);
@@ -39,6 +78,27 @@ describe("Robinhood Uniswap offline mock", function () {
     );
     swapRouter = await hre.ethers.getContractAt("ISwapRouter02", ADDRESSES.swapRouter02);
     weth = await hre.ethers.getContractAt("IWETH", ADDRESSES.weth);
+    permit2 = await hre.ethers.getContractAt("IPermit2", ADDRESSES.permit2);
+    universalRouter = await hre.ethers.getContractAt(
+      "IUniversalRouter",
+      ADDRESSES.universalRouter,
+    );
+    poolManagerV4 = await hre.ethers.getContractAt(
+      "IUniswapV4PoolManager",
+      ADDRESSES.uniswapV4PoolManager,
+    );
+    stateViewV4 = await hre.ethers.getContractAt(
+      "IUniswapV4StateView",
+      ADDRESSES.uniswapV4StateView,
+    );
+    positionDescriptorV4 = await hre.ethers.getContractAt(
+      "IUniswapV4PositionDescriptor",
+      ADDRESSES.uniswapV4PositionDescriptor,
+    );
+    positionManagerV4 = await hre.ethers.getContractAt(
+      "IUniswapV4PositionManager",
+      ADDRESSES.uniswapV4PositionManager,
+    );
   });
 
   beforeEach(async function () {
@@ -53,6 +113,10 @@ describe("Robinhood Uniswap offline mock", function () {
       first.target.toLowerCase() < second.target.toLowerCase()
         ? [first, second]
         : [second, first];
+
+    const MockV4Router = await hre.ethers.getContractFactory("MockV4Router");
+    mockV4Router = await MockV4Router.deploy(ADDRESSES.uniswapV4PoolManager);
+    await mockV4Router.waitForDeployment();
   });
 
   afterEach(async function () {
@@ -88,6 +152,126 @@ describe("Robinhood Uniswap offline mock", function () {
     return { fee, mintParams, mintResult, pool, poolAddress };
   }
 
+  async function addV2Liquidity(liquidityAmount = hre.ethers.parseEther("2")) {
+    await token0.approve(routerV2.target, liquidityAmount);
+    await token1.approve(routerV2.target, liquidityAmount);
+    await routerV2.addLiquidity(
+      token0.target,
+      token1.target,
+      liquidityAmount,
+      liquidityAmount,
+      0,
+      0,
+      admin.address,
+      DEADLINE,
+    );
+
+    const pairAddress = await factoryV2.getPair(token0.target, token1.target);
+    const pair = await hre.ethers.getContractAt("IUniswapV2Pair", pairAddress);
+    return { liquidityAmount, pair, pairAddress };
+  }
+
+  async function approvePermit2Spender(token, spenderAddress, amount) {
+    const block = await hre.ethers.provider.getBlock("latest");
+    const expiration = BigInt(block.timestamp + 3600);
+    await token.approve(permit2.target, amount);
+    await permit2.approve(token.target, spenderAddress, amount, expiration);
+  }
+
+  async function approveUniversalRouter(token, amount) {
+    await approvePermit2Spender(token, universalRouter.target, amount);
+  }
+
+  function encodeV2Swap(recipient, amount, limit, path) {
+    return hre.ethers.AbiCoder.defaultAbiCoder().encode(
+      ["address", "uint256", "uint256", "address[]", "bool", "uint256[]"],
+      [recipient, amount, limit, path, true, []],
+    );
+  }
+
+  function encodeV3Swap(recipient, amount, limit, path) {
+    return hre.ethers.AbiCoder.defaultAbiCoder().encode(
+      ["address", "uint256", "uint256", "bytes", "bool", "uint256[]"],
+      [recipient, amount, limit, path, true, []],
+    );
+  }
+
+  function v4PoolKey() {
+    return {
+      currency0: token0.target,
+      currency1: token1.target,
+      fee: 3000,
+      tickSpacing: 60,
+      hooks: hre.ethers.ZeroAddress,
+    };
+  }
+
+  function v4PoolId(key) {
+    return hre.ethers.keccak256(
+      hre.ethers.AbiCoder.defaultAbiCoder().encode(
+        [
+          "tuple(address currency0,address currency1,uint24 fee,int24 tickSpacing,address hooks)",
+        ],
+        [key],
+      ),
+    );
+  }
+
+  async function initializeV4Pool() {
+    const key = v4PoolKey();
+    const poolId = v4PoolId(key);
+    await positionManagerV4.initializePool(key, Q96);
+    return { key, poolId };
+  }
+
+  async function mintV4Position(liquidityDelta = hre.ethers.parseEther("2")) {
+    const { key, poolId } = await initializeV4Pool();
+    const amount0Max = hre.ethers.parseEther("3");
+    const amount1Max = hre.ethers.parseEther("3");
+    await approvePermit2Spender(token0, positionManagerV4.target, amount0Max);
+    await approvePermit2Spender(token1, positionManagerV4.target, amount1Max);
+    const params = {
+      tickLower: -887220,
+      tickUpper: 887220,
+      liquidityDelta,
+      salt: hre.ethers.ZeroHash,
+    };
+    const tokenId = await positionManagerV4.nextTokenId();
+    const mintParams = hre.ethers.AbiCoder.defaultAbiCoder().encode(
+      [
+        "tuple(address currency0,address currency1,uint24 fee,int24 tickSpacing,address hooks)",
+        "int24",
+        "int24",
+        "uint256",
+        "uint128",
+        "uint128",
+        "address",
+        "bytes",
+      ],
+      [
+        key,
+        params.tickLower,
+        params.tickUpper,
+        liquidityDelta,
+        amount0Max,
+        amount1Max,
+        admin.address,
+        "0x",
+      ],
+    );
+    const settlePairParams = hre.ethers.AbiCoder.defaultAbiCoder().encode(
+      ["address", "address"],
+      [key.currency0, key.currency1],
+    );
+    const actions = `${V4_POSITION_MANAGER_ACTIONS.MINT_POSITION}${V4_POSITION_MANAGER_ACTIONS.SETTLE_PAIR.slice(2)}`;
+    const unlockData = hre.ethers.AbiCoder.defaultAbiCoder().encode(
+      ["bytes", "bytes[]"],
+      [actions, [mintParams, settlePairParams]],
+    );
+    await positionManagerV4.modifyLiquidities(unlockData, DEADLINE);
+    return { key, liquidityDelta, params, poolId, tokenId };
+  }
+
   it("injects the pinned Robinhood runtime bytecode", async function () {
     for (const [name, address] of Object.entries(ADDRESSES)) {
       const code = await hre.ethers.provider.getCode(address);
@@ -116,6 +300,391 @@ describe("Robinhood Uniswap offline mock", function () {
       await weth.withdraw(amount);
       expect(await weth.balanceOf(admin.address)).to.equal(0);
       expect(await weth.totalSupply()).to.equal(0);
+    });
+  });
+
+  describe("Permit2", function () {
+    it("starts with empty user state and performs allowance transfers", async function () {
+      const domainTypeHash = hre.ethers.keccak256(
+        hre.ethers.toUtf8Bytes(
+          "EIP712Domain(string name,uint256 chainId,address verifyingContract)",
+        ),
+      );
+      const nameHash = hre.ethers.keccak256(hre.ethers.toUtf8Bytes("Permit2"));
+      const expectedDomainSeparator = hre.ethers.keccak256(
+        hre.ethers.AbiCoder.defaultAbiCoder().encode(
+          ["bytes32", "bytes32", "uint256", "address"],
+          [domainTypeHash, nameHash, 4663, ADDRESSES.permit2],
+        ),
+      );
+      expect(await permit2.DOMAIN_SEPARATOR()).to.equal(expectedDomainSeparator);
+
+      let allowance = await permit2.allowance(admin.address, token0.target, spender.address);
+      expect(allowance.amount).to.equal(0);
+      expect(allowance.expiration).to.equal(0);
+      expect(allowance.nonce).to.equal(0);
+      expect(await permit2.nonceBitmap(admin.address, 0)).to.equal(0);
+
+      const amount = hre.ethers.parseEther("1");
+      const transferAmount = hre.ethers.parseEther("0.4");
+      const expiration = BigInt((await hre.ethers.provider.getBlock("latest")).timestamp + 3600);
+      await token0.approve(permit2.target, amount);
+      await permit2.approve(token0.target, spender.address, amount, expiration);
+
+      allowance = await permit2.allowance(admin.address, token0.target, spender.address);
+      expect(allowance.amount).to.equal(amount);
+      expect(allowance.expiration).to.equal(expiration);
+      expect(allowance.nonce).to.equal(0);
+
+      await permit2
+        .connect(spender)
+        .transferFrom(admin.address, spender.address, transferAmount, token0.target);
+
+      expect(await token0.balanceOf(spender.address)).to.equal(transferAmount);
+      allowance = await permit2.allowance(admin.address, token0.target, spender.address);
+      expect(allowance.amount).to.equal(amount - transferAmount);
+      expect(allowance.expiration).to.equal(expiration);
+      expect(allowance.nonce).to.equal(0);
+    });
+  });
+
+  describe("Universal Router", function () {
+    it("retains its immutable Robinhood wiring and starts with clean user state", async function () {
+      expect(await universalRouter.V3_POSITION_MANAGER()).to.equal(
+        ADDRESSES.nonfungiblePositionManager,
+      );
+      expect(await universalRouter.V4_POSITION_MANAGER()).to.equal(V4_POSITION_MANAGER);
+      expect(await universalRouter.poolManager()).to.equal(V4_POOL_MANAGER);
+      expect(await universalRouter.SPOKE_POOL()).to.equal(SPOKE_POOL);
+      expect(await universalRouter.noncesUsed(admin.address, hre.ethers.ZeroHash)).to.equal(false);
+
+      const domain = await universalRouter.eip712Domain();
+      expect(domain.name).to.equal("UniversalRouter");
+      expect(domain.version).to.equal("2");
+      expect(domain.chainId).to.equal(4663);
+      expect(domain.verifyingContract).to.equal(ADDRESSES.universalRouter);
+    });
+
+    it("wraps and unwraps ETH through its canonical WETH immutable", async function () {
+      const amount = hre.ethers.parseEther("0.5");
+      const wrapInput = hre.ethers.AbiCoder.defaultAbiCoder().encode(
+        ["address", "uint256"],
+        [universalRouter.target, amount],
+      );
+      const unwrapInput = hre.ethers.AbiCoder.defaultAbiCoder().encode(
+        ["address", "uint256"],
+        [admin.address, amount],
+      );
+
+      await universalRouter.execute(
+        `${UNIVERSAL_ROUTER_COMMANDS.WRAP_ETH}${UNIVERSAL_ROUTER_COMMANDS.UNWRAP_WETH.slice(2)}`,
+        [wrapInput, unwrapInput],
+        DEADLINE,
+        { value: amount },
+      );
+
+      expect(await weth.balanceOf(universalRouter.target)).to.equal(0);
+      expect(await weth.totalSupply()).to.equal(0);
+      expect(await hre.ethers.provider.getBalance(universalRouter.target)).to.equal(0);
+    });
+
+    it("executes a V2 exact-input swap paid through Permit2", async function () {
+      const { liquidityAmount } = await addV2Liquidity();
+      const amountIn = hre.ethers.parseEther("0.25");
+      const amountInWithFee = amountIn * 997n;
+      const expectedAmountOut =
+        (amountInWithFee * liquidityAmount) / (liquidityAmount * 1000n + amountInWithFee);
+      await approveUniversalRouter(token0, amountIn);
+
+      const token0Before = await token0.balanceOf(admin.address);
+      const token1Before = await token1.balanceOf(admin.address);
+      const input = encodeV2Swap(
+        admin.address,
+        amountIn,
+        expectedAmountOut,
+        [token0.target, token1.target],
+      );
+      await universalRouter.execute(
+        UNIVERSAL_ROUTER_COMMANDS.V2_SWAP_EXACT_IN,
+        [input],
+        DEADLINE,
+      );
+
+      expect(await token0.balanceOf(admin.address)).to.equal(token0Before - amountIn);
+      expect(await token1.balanceOf(admin.address)).to.equal(token1Before + expectedAmountOut);
+    });
+
+    it("executes a V2 exact-output swap paid through Permit2", async function () {
+      const { liquidityAmount } = await addV2Liquidity();
+      const amountOut = hre.ethers.parseEther("0.1");
+      const numerator = liquidityAmount * amountOut * 1000n;
+      const denominator = (liquidityAmount - amountOut) * 997n;
+      const expectedAmountIn = numerator / denominator + 1n;
+      const amountInMaximum = hre.ethers.parseEther("0.2");
+      await approveUniversalRouter(token0, amountInMaximum);
+
+      const token0Before = await token0.balanceOf(admin.address);
+      const token1Before = await token1.balanceOf(admin.address);
+      const input = encodeV2Swap(
+        admin.address,
+        amountOut,
+        amountInMaximum,
+        [token0.target, token1.target],
+      );
+      await universalRouter.execute(
+        UNIVERSAL_ROUTER_COMMANDS.V2_SWAP_EXACT_OUT,
+        [input],
+        DEADLINE,
+      );
+
+      expect(await token0.balanceOf(admin.address)).to.equal(token0Before - expectedAmountIn);
+      expect(await token1.balanceOf(admin.address)).to.equal(token1Before + amountOut);
+    });
+
+    it("executes a V3 exact-input swap paid through Permit2", async function () {
+      const { fee } = await mintV3Position();
+      const amountIn = hre.ethers.parseEther("0.25");
+      await approveUniversalRouter(token0, amountIn);
+      const path = hre.ethers.solidityPacked(
+        ["address", "uint24", "address"],
+        [token0.target, fee, token1.target],
+      );
+
+      const token0Before = await token0.balanceOf(admin.address);
+      const token1Before = await token1.balanceOf(admin.address);
+      const input = encodeV3Swap(admin.address, amountIn, 1, path);
+      await universalRouter.execute(
+        UNIVERSAL_ROUTER_COMMANDS.V3_SWAP_EXACT_IN,
+        [input],
+        DEADLINE,
+      );
+
+      expect(await token0.balanceOf(admin.address)).to.equal(token0Before - amountIn);
+      expect(await token1.balanceOf(admin.address)).to.be.gt(token1Before);
+    });
+
+    it("executes a V3 exact-output swap paid through Permit2", async function () {
+      const { fee } = await mintV3Position();
+      const amountOut = hre.ethers.parseEther("0.1");
+      const amountInMaximum = hre.ethers.parseEther("0.5");
+      await approveUniversalRouter(token0, amountInMaximum);
+      const reversedPath = hre.ethers.solidityPacked(
+        ["address", "uint24", "address"],
+        [token1.target, fee, token0.target],
+      );
+
+      const token0Before = await token0.balanceOf(admin.address);
+      const token1Before = await token1.balanceOf(admin.address);
+      const input = encodeV3Swap(admin.address, amountOut, amountInMaximum, reversedPath);
+      await universalRouter.execute(
+        UNIVERSAL_ROUTER_COMMANDS.V3_SWAP_EXACT_OUT,
+        [input],
+        DEADLINE,
+      );
+
+      const amountIn = token0Before - (await token0.balanceOf(admin.address));
+      expect(amountIn).to.be.gt(0);
+      expect(amountIn).to.be.lte(amountInMaximum);
+      expect(await token1.balanceOf(admin.address)).to.equal(token1Before + amountOut);
+    });
+  });
+
+  describe("Uniswap V4 PoolManager", function () {
+    it("wires the V4 PositionDescriptor proxy with its constructor immutables", async function () {
+      expect(await positionDescriptorV4.poolManager()).to.equal(
+        ADDRESSES.uniswapV4PoolManager,
+      );
+      expect(await positionDescriptorV4.wrappedNative()).to.equal(ADDRESSES.weth);
+      expect(await positionDescriptorV4.nativeCurrencyLabel()).to.equal("ETH");
+      expect(await positionDescriptorV4.currencyRatioPriority(hre.ethers.ZeroAddress)).to.equal(
+        await positionDescriptorV4.currencyRatioPriority(ADDRESSES.weth),
+      );
+
+      const implementationSlot = await hre.ethers.provider.getStorage(
+        positionDescriptorV4.target,
+        EIP1967_IMPLEMENTATION_SLOT,
+      );
+      const adminSlot = await hre.ethers.provider.getStorage(
+        positionDescriptorV4.target,
+        EIP1967_ADMIN_SLOT,
+      );
+      expect(hre.ethers.getAddress(hre.ethers.dataSlice(implementationSlot, 12))).to.equal(
+        ADDRESSES.uniswapV4PositionDescriptorImplementation,
+      );
+      expect(hre.ethers.getAddress(hre.ethers.dataSlice(adminSlot, 12))).to.equal(
+        V4_POSITION_DESCRIPTOR_PROXY_ADMIN,
+      );
+    });
+
+    it("retains owner wiring while protocol-fee and pool state start clean", async function () {
+      expect(await poolManagerV4.owner()).to.equal(UNISWAP_OWNER);
+      expect(await poolManagerV4.protocolFeeController()).to.equal(hre.ethers.ZeroAddress);
+      expect(await poolManagerV4.protocolFeesAccrued(hre.ethers.ZeroAddress)).to.equal(0);
+      expect(await poolManagerV4.protocolFeesAccrued(ADDRESSES.weth)).to.equal(0);
+      expect(await stateViewV4.poolManager()).to.equal(ADDRESSES.uniswapV4PoolManager);
+
+      const slot0 = await stateViewV4.getSlot0(v4PoolId(v4PoolKey()));
+      expect(slot0.sqrtPriceX96).to.equal(0);
+      expect(slot0.tick).to.equal(0);
+      expect(slot0.protocolFee).to.equal(0);
+      expect(slot0.lpFee).to.equal(0);
+    });
+
+    it("recreates clean V4 PositionManager constructor state and immutables", async function () {
+      expect(await positionManagerV4.name()).to.equal("Uniswap v4 Positions NFT");
+      expect(await positionManagerV4.symbol()).to.equal("UNI-V4-POSM");
+      expect(await positionManagerV4.nextTokenId()).to.equal(1);
+      expect(await positionManagerV4.poolManager()).to.equal(ADDRESSES.uniswapV4PoolManager);
+      expect(await positionManagerV4.permit2()).to.equal(ADDRESSES.permit2);
+      expect(await positionManagerV4.tokenDescriptor()).to.equal(
+        ADDRESSES.uniswapV4PositionDescriptor,
+      );
+      expect(await positionManagerV4.WETH9()).to.equal(ADDRESSES.weth);
+      expect(await positionManagerV4.unsubscribeGasLimit()).to.equal(300000);
+      expect(await positionManagerV4.nonces(admin.address, 0)).to.equal(0);
+      expect(await positionManagerV4.positionInfo(1)).to.equal(0);
+
+      const domainTypeHash = hre.ethers.keccak256(
+        hre.ethers.toUtf8Bytes(
+          "EIP712Domain(string name,uint256 chainId,address verifyingContract)",
+        ),
+      );
+      const nameHash = hre.ethers.keccak256(
+        hre.ethers.toUtf8Bytes("Uniswap v4 Positions NFT"),
+      );
+      const expectedDomainSeparator = hre.ethers.keccak256(
+        hre.ethers.AbiCoder.defaultAbiCoder().encode(
+          ["bytes32", "bytes32", "uint256", "address"],
+          [domainTypeHash, nameHash, 4663, positionManagerV4.target],
+        ),
+      );
+      expect(await positionManagerV4.DOMAIN_SEPARATOR()).to.equal(expectedDomainSeparator);
+    });
+
+    it("initializes a clean hookless pool through the singleton", async function () {
+      const { key, poolId } = await initializeV4Pool();
+      const slot0 = await stateViewV4.getSlot0(poolId);
+      expect(slot0.sqrtPriceX96).to.equal(Q96);
+      expect(slot0.tick).to.equal(0);
+      expect(slot0.protocolFee).to.equal(0);
+      expect(slot0.lpFee).to.equal(key.fee);
+      expect(await stateViewV4.getLiquidity(poolId)).to.equal(0);
+
+      await expect(poolManagerV4.initialize(key, Q96)).to.be.reverted;
+    });
+
+    it("requires unlock and mints then burns a canonical position NFT", async function () {
+      const liquidityDelta = hre.ethers.parseEther("2");
+      const params = {
+        tickLower: -887220,
+        tickUpper: 887220,
+        liquidityDelta,
+        salt: hre.ethers.ZeroHash,
+      };
+      await expect(poolManagerV4.modifyLiquidity(v4PoolKey(), params, "0x")).to.be.reverted;
+
+      const token0BeforeMint = await token0.balanceOf(admin.address);
+      const token1BeforeMint = await token1.balanceOf(admin.address);
+      const { key, poolId, tokenId } = await mintV4Position(liquidityDelta);
+
+      expect(await stateViewV4.getLiquidity(poolId)).to.equal(liquidityDelta);
+      expect(await token0.balanceOf(admin.address)).to.be.lt(token0BeforeMint);
+      expect(await token1.balanceOf(admin.address)).to.be.lt(token1BeforeMint);
+      expect(await token0.balanceOf(poolManagerV4.target)).to.be.gt(0);
+      expect(await token1.balanceOf(poolManagerV4.target)).to.be.gt(0);
+      expect(await positionManagerV4.ownerOf(tokenId)).to.equal(admin.address);
+      expect(await positionManagerV4.balanceOf(admin.address)).to.equal(1);
+      expect(await positionManagerV4.nextTokenId()).to.equal(2);
+      expect(await positionManagerV4.getPositionLiquidity(tokenId)).to.equal(liquidityDelta);
+      const positionData = await positionManagerV4.getPoolAndPositionInfo(tokenId);
+      expect(positionData.poolKey.currency0).to.equal(key.currency0);
+      expect(positionData.poolKey.currency1).to.equal(key.currency1);
+      expect(positionData.poolKey.fee).to.equal(key.fee);
+      expect(positionData.poolKey.tickSpacing).to.equal(key.tickSpacing);
+      expect(positionData.poolKey.hooks).to.equal(key.hooks);
+      const position = await stateViewV4.getPositionInfo(
+        poolId,
+        positionManagerV4.target,
+        params.tickLower,
+        params.tickUpper,
+        hre.ethers.zeroPadValue(hre.ethers.toBeHex(tokenId), 32),
+      );
+      expect(position.liquidity).to.equal(liquidityDelta);
+      expect(await positionManagerV4.tokenURI(tokenId)).to.match(
+        /^data:application\/json;base64/,
+      );
+
+      const token0BeforeRemoval = await token0.balanceOf(admin.address);
+      const token1BeforeRemoval = await token1.balanceOf(admin.address);
+      const burnParams = hre.ethers.AbiCoder.defaultAbiCoder().encode(
+        ["uint256", "uint128", "uint128", "bytes"],
+        [tokenId, 0, 0, "0x"],
+      );
+      const takePairParams = hre.ethers.AbiCoder.defaultAbiCoder().encode(
+        ["address", "address", "address"],
+        [key.currency0, key.currency1, admin.address],
+      );
+      const burnActions = `${V4_POSITION_MANAGER_ACTIONS.BURN_POSITION}${V4_POSITION_MANAGER_ACTIONS.TAKE_PAIR.slice(2)}`;
+      const burnUnlockData = hre.ethers.AbiCoder.defaultAbiCoder().encode(
+        ["bytes", "bytes[]"],
+        [burnActions, [burnParams, takePairParams]],
+      );
+      await positionManagerV4.modifyLiquidities(burnUnlockData, DEADLINE);
+
+      expect(await stateViewV4.getLiquidity(poolId)).to.equal(0);
+      await expect(positionManagerV4.ownerOf(tokenId)).to.be.revertedWith("NOT_MINTED");
+      expect(await positionManagerV4.balanceOf(admin.address)).to.equal(0);
+      expect(await positionManagerV4.positionInfo(tokenId)).to.equal(0);
+      expect(
+        (
+          await stateViewV4.getPositionInfo(
+            poolId,
+            positionManagerV4.target,
+            params.tickLower,
+            params.tickUpper,
+            hre.ethers.zeroPadValue(hre.ethers.toBeHex(tokenId), 32),
+          )
+        ).liquidity,
+      ).to.equal(0);
+      expect(await token0.balanceOf(admin.address)).to.be.gt(token0BeforeRemoval);
+      expect(await token1.balanceOf(admin.address)).to.be.gt(token1BeforeRemoval);
+    });
+
+    it("swaps in both directions across separate unlock transactions", async function () {
+      const { key, poolId } = await mintV4Position();
+      await token0.approve(mockV4Router.target, hre.ethers.MaxUint256);
+      await token1.approve(mockV4Router.target, hre.ethers.MaxUint256);
+      const amountIn = hre.ethers.parseEther("0.25");
+      const token0Before = await token0.balanceOf(admin.address);
+      const token1Before = await token1.balanceOf(admin.address);
+      await mockV4Router.swap(
+        key,
+        {
+          zeroForOne: true,
+          amountSpecified: -amountIn,
+          sqrtPriceLimitX96: MIN_SQRT_RATIO + 1n,
+        },
+        admin.address,
+      );
+
+      const token0AfterFirstSwap = await token0.balanceOf(admin.address);
+      const token1AfterFirstSwap = await token1.balanceOf(admin.address);
+      expect(token0AfterFirstSwap).to.equal(token0Before - amountIn);
+      expect(token1AfterFirstSwap).to.be.gt(token1Before);
+      expect((await stateViewV4.getSlot0(poolId)).sqrtPriceX96).to.be.lt(Q96);
+
+      await mockV4Router.swap(
+        key,
+        {
+          zeroForOne: false,
+          amountSpecified: -amountIn,
+          sqrtPriceLimitX96: MAX_SQRT_RATIO - 1n,
+        },
+        admin.address,
+      );
+
+      expect(await token1.balanceOf(admin.address)).to.equal(token1AfterFirstSwap - amountIn);
+      expect(await token0.balanceOf(admin.address)).to.be.gt(token0AfterFirstSwap);
     });
   });
 
