@@ -13,7 +13,7 @@ and allowances are deliberately excluded.
 ## Included contracts
 
 - Uniswap V2 Factory and Router02
-- Uniswap V3 Factory, SwapRouter02, and NonfungiblePositionManager
+- Uniswap V3 Factory, SwapRouter02, QuoterV2, and NonfungiblePositionManager
 - Robinhood WETH proxy and `aeWETH` implementation
 - NonfungibleTokenPositionDescriptor proxy and implementation
 - NFTDescriptor linked library
@@ -22,14 +22,17 @@ and allowances are deliberately excluded.
 - Uniswap V4 PoolManager and StateView
 - Uniswap V4 PositionDescriptor proxy and implementation
 - Uniswap V4 PositionManager
+- Uniswap V4 Quoter
+- Uniswap V4 ReservesLens
 
-V4 PoolManager tests deploy a temporary local `MockV4Router` only for direct
-swap coverage. Canonical liquidity positions use the injected PositionManager;
-the mock will be removed when Universal Router V4 swap coverage is included.
+Canonical V4 liquidity positions use the injected PositionManager, while V4
+swaps execute through the injected Universal Router and Permit2.
 
-Universal Router V4 commands are present in the injected production bytecode,
-and its PoolManager dependency is included. V4 swap command coverage and the
-production PositionManager liquidity path are deferred to the next V4 stage.
+Universal Router V4 exact-input and exact-output command paths are covered.
+V4 exact-input and exact-output quotes are checked against the corresponding
+executed swaps.
+V3 QuoterV2 quotes are likewise checked against executed swaps, and ReservesLens
+is validated against locally created V4 liquidity before and after a swap.
 
 ## Usage
 

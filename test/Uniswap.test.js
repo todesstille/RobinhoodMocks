@@ -13,8 +13,6 @@ const {
 const Q96 = 1n << 96n;
 const DEADLINE = hre.ethers.MaxUint256;
 const MAX_UINT128 = (1n << 128n) - 1n;
-const MIN_SQRT_RATIO = 4295128739n;
-const MAX_SQRT_RATIO = 1461446703485210103287273052203988822378723970342n;
 const EIP1967_IMPLEMENTATION_SLOT =
   "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
 const EIP1967_ADMIN_SLOT =
@@ -29,6 +27,13 @@ const UNIVERSAL_ROUTER_COMMANDS = {
   V2_SWAP_EXACT_OUT: "0x09",
   WRAP_ETH: "0x0b",
   UNWRAP_WETH: "0x0c",
+  V4_SWAP: "0x10",
+};
+const V4_ROUTER_ACTIONS = {
+  SWAP_EXACT_IN_SINGLE: "0x06",
+  SWAP_EXACT_OUT_SINGLE: "0x08",
+  SETTLE_ALL: "0x0c",
+  TAKE_ALL: "0x0f",
 };
 const V4_POSITION_MANAGER_ACTIONS = {
   DECREASE_LIQUIDITY: "0x01",
@@ -53,6 +58,7 @@ describe("Robinhood Uniswap offline mock", function () {
   let factoryV3;
   let nfpm;
   let swapRouter;
+  let quoterV2;
   let weth;
   let permit2;
   let universalRouter;
@@ -60,7 +66,8 @@ describe("Robinhood Uniswap offline mock", function () {
   let stateViewV4;
   let positionDescriptorV4;
   let positionManagerV4;
-  let mockV4Router;
+  let quoterV4;
+  let reservesLensV4;
   let snapshot;
   let token0;
   let token1;
@@ -77,6 +84,7 @@ describe("Robinhood Uniswap offline mock", function () {
       ADDRESSES.nonfungiblePositionManager,
     );
     swapRouter = await hre.ethers.getContractAt("ISwapRouter02", ADDRESSES.swapRouter02);
+    quoterV2 = await hre.ethers.getContractAt("IQuoterV2", ADDRESSES.quoterV2);
     weth = await hre.ethers.getContractAt("IWETH", ADDRESSES.weth);
     permit2 = await hre.ethers.getContractAt("IPermit2", ADDRESSES.permit2);
     universalRouter = await hre.ethers.getContractAt(
@@ -99,6 +107,14 @@ describe("Robinhood Uniswap offline mock", function () {
       "IUniswapV4PositionManager",
       ADDRESSES.uniswapV4PositionManager,
     );
+    quoterV4 = await hre.ethers.getContractAt(
+      "IUniswapV4Quoter",
+      ADDRESSES.uniswapV4Quoter,
+    );
+    reservesLensV4 = await hre.ethers.getContractAt(
+      "IUniswapV4ReservesLens",
+      ADDRESSES.uniswapV4ReservesLens,
+    );
   });
 
   beforeEach(async function () {
@@ -113,10 +129,6 @@ describe("Robinhood Uniswap offline mock", function () {
       first.target.toLowerCase() < second.target.toLowerCase()
         ? [first, second]
         : [second, first];
-
-    const MockV4Router = await hre.ethers.getContractFactory("MockV4Router");
-    mockV4Router = await MockV4Router.deploy(ADDRESSES.uniswapV4PoolManager);
-    await mockV4Router.waitForDeployment();
   });
 
   afterEach(async function () {
@@ -193,6 +205,38 @@ describe("Robinhood Uniswap offline mock", function () {
     return hre.ethers.AbiCoder.defaultAbiCoder().encode(
       ["address", "uint256", "uint256", "bytes", "bool", "uint256[]"],
       [recipient, amount, limit, path, true, []],
+    );
+  }
+
+  function encodeV4UniversalRouterSwap({
+    action,
+    key,
+    zeroForOne,
+    amount,
+    limit,
+    inputCurrency,
+    inputMaximum,
+    outputCurrency,
+    outputMinimum,
+  }) {
+    const swapParams = hre.ethers.AbiCoder.defaultAbiCoder().encode(
+      [
+        "tuple(tuple(address currency0,address currency1,uint24 fee,int24 tickSpacing,address hooks) poolKey,bool zeroForOne,uint128 amount,uint128 limit,uint256 minHopPriceX36,bytes hookData)",
+      ],
+      [[key, zeroForOne, amount, limit, 0, "0x"]],
+    );
+    const settleParams = hre.ethers.AbiCoder.defaultAbiCoder().encode(
+      ["address", "uint256"],
+      [inputCurrency, inputMaximum],
+    );
+    const takeParams = hre.ethers.AbiCoder.defaultAbiCoder().encode(
+      ["address", "uint256"],
+      [outputCurrency, outputMinimum],
+    );
+    const actions = `${action}${V4_ROUTER_ACTIONS.SETTLE_ALL.slice(2)}${V4_ROUTER_ACTIONS.TAKE_ALL.slice(2)}`;
+    return hre.ethers.AbiCoder.defaultAbiCoder().encode(
+      ["bytes", "bytes[]"],
+      [actions, [swapParams, settleParams, takeParams]],
     );
   }
 
@@ -487,6 +531,194 @@ describe("Robinhood Uniswap offline mock", function () {
       expect(amountIn).to.be.lte(amountInMaximum);
       expect(await token1.balanceOf(admin.address)).to.equal(token1Before + amountOut);
     });
+
+    it("executes a V4 exact-input swap paid through Permit2", async function () {
+      const { key, poolId } = await mintV4Position();
+      const amountIn = hre.ethers.parseEther("0.25");
+      await approveUniversalRouter(token0, amountIn);
+      const input = encodeV4UniversalRouterSwap({
+        action: V4_ROUTER_ACTIONS.SWAP_EXACT_IN_SINGLE,
+        key,
+        zeroForOne: true,
+        amount: amountIn,
+        limit: 1,
+        inputCurrency: token0.target,
+        inputMaximum: amountIn,
+        outputCurrency: token1.target,
+        outputMinimum: 1,
+      });
+
+      const token0Before = await token0.balanceOf(admin.address);
+      const token1Before = await token1.balanceOf(admin.address);
+      await universalRouter.execute(
+        UNIVERSAL_ROUTER_COMMANDS.V4_SWAP,
+        [input],
+        DEADLINE,
+      );
+
+      expect(await token0.balanceOf(admin.address)).to.equal(token0Before - amountIn);
+      expect(await token1.balanceOf(admin.address)).to.be.gt(token1Before);
+      expect((await stateViewV4.getSlot0(poolId)).sqrtPriceX96).to.be.lt(Q96);
+    });
+
+    it("executes a V4 exact-output swap paid through Permit2", async function () {
+      const { key } = await mintV4Position();
+      const amountOut = hre.ethers.parseEther("0.1");
+      const amountInMaximum = hre.ethers.parseEther("0.5");
+      await approveUniversalRouter(token0, amountInMaximum);
+      const input = encodeV4UniversalRouterSwap({
+        action: V4_ROUTER_ACTIONS.SWAP_EXACT_OUT_SINGLE,
+        key,
+        zeroForOne: true,
+        amount: amountOut,
+        limit: amountInMaximum,
+        inputCurrency: token0.target,
+        inputMaximum: amountInMaximum,
+        outputCurrency: token1.target,
+        outputMinimum: amountOut,
+      });
+
+      const token0Before = await token0.balanceOf(admin.address);
+      const token1Before = await token1.balanceOf(admin.address);
+      await universalRouter.execute(
+        UNIVERSAL_ROUTER_COMMANDS.V4_SWAP,
+        [input],
+        DEADLINE,
+      );
+
+      const amountIn = token0Before - (await token0.balanceOf(admin.address));
+      expect(amountIn).to.be.gt(0);
+      expect(amountIn).to.be.lte(amountInMaximum);
+      expect(await token1.balanceOf(admin.address)).to.equal(token1Before + amountOut);
+    });
+  });
+
+  describe("Uniswap V4 Quoter", function () {
+    it("points at the injected V4 PoolManager", async function () {
+      expect(await quoterV4.poolManager()).to.equal(ADDRESSES.uniswapV4PoolManager);
+    });
+
+    it("matches an executed exact-input V4 swap", async function () {
+      const { key, poolId } = await mintV4Position();
+      const amountIn = hre.ethers.parseEther("0.25");
+      const slot0Before = await stateViewV4.getSlot0(poolId);
+      const [quotedAmountOut, gasEstimate] =
+        await quoterV4.quoteExactInputSingle.staticCall({
+          poolKey: key,
+          zeroForOne: true,
+          exactAmount: amountIn,
+          hookData: "0x",
+        });
+
+      expect(quotedAmountOut).to.be.gt(0);
+      expect(gasEstimate).to.be.gt(0);
+      expect((await stateViewV4.getSlot0(poolId)).sqrtPriceX96).to.equal(
+        slot0Before.sqrtPriceX96,
+      );
+
+      await approveUniversalRouter(token0, amountIn);
+      const input = encodeV4UniversalRouterSwap({
+        action: V4_ROUTER_ACTIONS.SWAP_EXACT_IN_SINGLE,
+        key,
+        zeroForOne: true,
+        amount: amountIn,
+        limit: 1,
+        inputCurrency: token0.target,
+        inputMaximum: amountIn,
+        outputCurrency: token1.target,
+        outputMinimum: quotedAmountOut,
+      });
+      const token1Before = await token1.balanceOf(admin.address);
+      await universalRouter.execute(UNIVERSAL_ROUTER_COMMANDS.V4_SWAP, [input], DEADLINE);
+
+      expect((await token1.balanceOf(admin.address)) - token1Before).to.equal(
+        quotedAmountOut,
+      );
+    });
+
+    it("matches an executed exact-output V4 swap", async function () {
+      const { key } = await mintV4Position();
+      const amountOut = hre.ethers.parseEther("0.1");
+      const [quotedAmountIn, gasEstimate] =
+        await quoterV4.quoteExactOutputSingle.staticCall({
+          poolKey: key,
+          zeroForOne: true,
+          exactAmount: amountOut,
+          hookData: "0x",
+        });
+
+      expect(quotedAmountIn).to.be.gt(0);
+      expect(gasEstimate).to.be.gt(0);
+
+      await approveUniversalRouter(token0, quotedAmountIn);
+      const input = encodeV4UniversalRouterSwap({
+        action: V4_ROUTER_ACTIONS.SWAP_EXACT_OUT_SINGLE,
+        key,
+        zeroForOne: true,
+        amount: amountOut,
+        limit: quotedAmountIn,
+        inputCurrency: token0.target,
+        inputMaximum: quotedAmountIn,
+        outputCurrency: token1.target,
+        outputMinimum: amountOut,
+      });
+      const token0Before = await token0.balanceOf(admin.address);
+      await universalRouter.execute(UNIVERSAL_ROUTER_COMMANDS.V4_SWAP, [input], DEADLINE);
+
+      expect(token0Before - (await token0.balanceOf(admin.address))).to.equal(
+        quotedAmountIn,
+      );
+    });
+  });
+
+  describe("Uniswap V4 ReservesLens", function () {
+    it("reports the locally created pool reserves and follows a swap", async function () {
+      const { key, liquidityDelta, poolId } = await mintV4Position();
+      const before = await reservesLensV4.getPoolTVL(poolManagerV4.target, key);
+
+      expect(before.coreAmount0).to.be.gt(0);
+      expect(before.coreAmount1).to.be.gt(0);
+      expect(before.sqrtPriceX96).to.equal(Q96);
+      expect(before.tick).to.equal(0);
+      expect(before.activeLiquidity).to.equal(liquidityDelta);
+      expect(before.blockNumber).to.equal(await hre.ethers.provider.getBlockNumber());
+      expect(before.hookReserves0).to.equal(0);
+      expect(before.hookReserves1).to.equal(0);
+      expect(before.hookEffective0).to.equal(0);
+      expect(before.hookEffective1).to.equal(0);
+      expect(before.statsProvider).to.equal(hre.ethers.ZeroAddress);
+      expect(before.hookPermissions).to.equal(0);
+      expect(before.hasCustomAccounting).to.equal(false);
+
+      const amountIn = hre.ethers.parseEther("0.25");
+      const [quotedAmountOut] = await quoterV4.quoteExactInputSingle.staticCall({
+        poolKey: key,
+        zeroForOne: true,
+        exactAmount: amountIn,
+        hookData: "0x",
+      });
+      await approveUniversalRouter(token0, amountIn);
+      const input = encodeV4UniversalRouterSwap({
+        action: V4_ROUTER_ACTIONS.SWAP_EXACT_IN_SINGLE,
+        key,
+        zeroForOne: true,
+        amount: amountIn,
+        limit: 1,
+        inputCurrency: token0.target,
+        inputMaximum: amountIn,
+        outputCurrency: token1.target,
+        outputMinimum: quotedAmountOut,
+      });
+      await universalRouter.execute(UNIVERSAL_ROUTER_COMMANDS.V4_SWAP, [input], DEADLINE);
+
+      const after = await reservesLensV4.getPoolTVL(poolManagerV4.target, key);
+      const slot0 = await stateViewV4.getSlot0(poolId);
+      expect(after.coreAmount0).to.be.gt(before.coreAmount0);
+      expect(after.coreAmount1).to.be.lt(before.coreAmount1);
+      expect(after.sqrtPriceX96).to.equal(slot0.sqrtPriceX96);
+      expect(after.tick).to.equal(slot0.tick);
+      expect(after.activeLiquidity).to.equal(liquidityDelta);
+    });
   });
 
   describe("Uniswap V4 PoolManager", function () {
@@ -648,43 +880,6 @@ describe("Robinhood Uniswap offline mock", function () {
       ).to.equal(0);
       expect(await token0.balanceOf(admin.address)).to.be.gt(token0BeforeRemoval);
       expect(await token1.balanceOf(admin.address)).to.be.gt(token1BeforeRemoval);
-    });
-
-    it("swaps in both directions across separate unlock transactions", async function () {
-      const { key, poolId } = await mintV4Position();
-      await token0.approve(mockV4Router.target, hre.ethers.MaxUint256);
-      await token1.approve(mockV4Router.target, hre.ethers.MaxUint256);
-      const amountIn = hre.ethers.parseEther("0.25");
-      const token0Before = await token0.balanceOf(admin.address);
-      const token1Before = await token1.balanceOf(admin.address);
-      await mockV4Router.swap(
-        key,
-        {
-          zeroForOne: true,
-          amountSpecified: -amountIn,
-          sqrtPriceLimitX96: MIN_SQRT_RATIO + 1n,
-        },
-        admin.address,
-      );
-
-      const token0AfterFirstSwap = await token0.balanceOf(admin.address);
-      const token1AfterFirstSwap = await token1.balanceOf(admin.address);
-      expect(token0AfterFirstSwap).to.equal(token0Before - amountIn);
-      expect(token1AfterFirstSwap).to.be.gt(token1Before);
-      expect((await stateViewV4.getSlot0(poolId)).sqrtPriceX96).to.be.lt(Q96);
-
-      await mockV4Router.swap(
-        key,
-        {
-          zeroForOne: false,
-          amountSpecified: -amountIn,
-          sqrtPriceLimitX96: MAX_SQRT_RATIO - 1n,
-        },
-        admin.address,
-      );
-
-      expect(await token1.balanceOf(admin.address)).to.equal(token1AfterFirstSwap - amountIn);
-      expect(await token0.balanceOf(admin.address)).to.be.gt(token0AfterFirstSwap);
     });
   });
 
@@ -849,7 +1044,78 @@ describe("Robinhood Uniswap offline mock", function () {
       expect(await swapRouter.factory()).to.equal(ADDRESSES.uniswapV3Factory);
       expect(await swapRouter.factoryV2()).to.equal(ADDRESSES.uniswapV2Factory);
       expect(await swapRouter.WETH9()).to.equal(ADDRESSES.weth);
+      expect(await quoterV2.factory()).to.equal(ADDRESSES.uniswapV3Factory);
+      expect(await quoterV2.WETH9()).to.equal(ADDRESSES.weth);
       await expect(factoryV3.createPool(token0.target, token1.target, 250)).to.be.reverted;
+    });
+
+    it("matches a QuoterV2 exact-input quote with the executed swap", async function () {
+      const { fee, pool } = await mintV3Position();
+      const amountIn = hre.ethers.parseEther("0.25");
+      const [quotedAmountOut, quotedSqrtPriceX96, , gasEstimate] =
+        await quoterV2.quoteExactInputSingle.staticCall({
+          tokenIn: token0.target,
+          tokenOut: token1.target,
+          amountIn,
+          fee,
+          sqrtPriceLimitX96: 0,
+        });
+
+      expect(quotedAmountOut).to.be.gt(0);
+      expect(gasEstimate).to.be.gt(0);
+      expect((await pool.slot0()).sqrtPriceX96).to.equal(Q96);
+
+      await token0.approve(swapRouter.target, amountIn);
+      const token1Before = await token1.balanceOf(admin.address);
+      await swapRouter.exactInputSingle({
+        tokenIn: token0.target,
+        tokenOut: token1.target,
+        fee,
+        recipient: admin.address,
+        amountIn,
+        amountOutMinimum: quotedAmountOut,
+        sqrtPriceLimitX96: 0,
+      });
+
+      expect((await token1.balanceOf(admin.address)) - token1Before).to.equal(
+        quotedAmountOut,
+      );
+      expect((await pool.slot0()).sqrtPriceX96).to.equal(quotedSqrtPriceX96);
+    });
+
+    it("matches a QuoterV2 exact-output quote with the executed swap", async function () {
+      const { fee, pool } = await mintV3Position();
+      const amountOut = hre.ethers.parseEther("0.1");
+      const [quotedAmountIn, quotedSqrtPriceX96, , gasEstimate] =
+        await quoterV2.quoteExactOutputSingle.staticCall({
+          tokenIn: token0.target,
+          tokenOut: token1.target,
+          amount: amountOut,
+          fee,
+          sqrtPriceLimitX96: 0,
+        });
+
+      expect(quotedAmountIn).to.be.gt(0);
+      expect(gasEstimate).to.be.gt(0);
+
+      await token0.approve(swapRouter.target, quotedAmountIn);
+      const token0Before = await token0.balanceOf(admin.address);
+      const token1Before = await token1.balanceOf(admin.address);
+      await swapRouter.exactOutputSingle({
+        tokenIn: token0.target,
+        tokenOut: token1.target,
+        fee,
+        recipient: admin.address,
+        amountOut,
+        amountInMaximum: quotedAmountIn,
+        sqrtPriceLimitX96: 0,
+      });
+
+      expect(token0Before - (await token0.balanceOf(admin.address))).to.equal(
+        quotedAmountIn,
+      );
+      expect((await token1.balanceOf(admin.address)) - token1Before).to.equal(amountOut);
+      expect((await pool.slot0()).sqrtPriceX96).to.equal(quotedSqrtPriceX96);
     });
 
     it("creates and initializes a pool, mints an NFT position and swaps", async function () {

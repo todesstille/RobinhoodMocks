@@ -11,6 +11,7 @@ const addresses = {
   uniswapV3Factory: "0x1f7d7550b1b028f7571e69a784071f0205fd2efa",
   nonfungiblePositionManager: "0x73991a25c818bf1f1128deaab1492d45638de0d3",
   swapRouter02: "0xcaf681a66d020601342297493863e78c959e5cb2",
+  quoterV2: "0x33e885ed0ec9bf04ecfb19341582aadcb4c8a9e7",
   weth: "0x0bd7d308f8e1639fab988df18a8011f41eacad73",
   wethImplementation: "0xc6b81b429797e0f555440b70cd99e032d7ae947e",
   tokenDescriptor: "0x6f84dae9c064ff453e5c8af51efb819f8f610225",
@@ -23,6 +24,8 @@ const addresses = {
   uniswapV4PositionDescriptor: "0x9639443158e8c5efa35bd45287bf2effd3d8dc06",
   uniswapV4PositionDescriptorImplementation: "0xc1514adf9caed7ab2cf2dd7b3225761df61f03a8",
   uniswapV4PositionManager: "0x58daec3116aae6d93017baaea7749052e8a04fa7",
+  uniswapV4Quoter: "0x8dc178efb8111bb0973dd9d722ebeff267c98f94",
+  uniswapV4ReservesLens: "0x0000001b173c3bbf3984d417d8614e3eed34865b",
 };
 
 async function rpc(method, params) {
