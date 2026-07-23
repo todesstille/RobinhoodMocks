@@ -31,7 +31,9 @@ const UNIVERSAL_ROUTER_COMMANDS = {
 };
 const V4_ROUTER_ACTIONS = {
   SWAP_EXACT_IN_SINGLE: "0x06",
+  SWAP_EXACT_IN: "0x07",
   SWAP_EXACT_OUT_SINGLE: "0x08",
+  SWAP_EXACT_OUT: "0x09",
   SETTLE_ALL: "0x0c",
   TAKE_ALL: "0x0f",
 };
@@ -135,19 +137,45 @@ describe("Robinhood Uniswap offline mock", function () {
     await snapshot.restore();
   });
 
-  async function mintV3Position(liquidityAmount = hre.ethers.parseEther("2")) {
+  function sortTokens(first, second) {
+    return first.target.toLowerCase() < second.target.toLowerCase()
+      ? [first, second]
+      : [second, first];
+  }
+
+  async function deployRouteToken() {
+    const Token = await hre.ethers.getContractFactory("MockToken");
+    const token = await Token.deploy(
+      "Mock Route Token",
+      "MRT",
+      hre.ethers.parseEther("10"),
+    );
+    await token.waitForDeployment();
+    return token;
+  }
+
+  async function mintV3PositionFor(
+    firstToken,
+    secondToken,
+    liquidityAmount = hre.ethers.parseEther("2"),
+  ) {
+    const [currency0, currency1] = sortTokens(firstToken, secondToken);
     const fee = 3000;
-    const poolAddress = await factoryV3.createPool.staticCall(token0.target, token1.target, fee);
-    await factoryV3.createPool(token0.target, token1.target, fee);
+    const poolAddress = await factoryV3.createPool.staticCall(
+      currency0.target,
+      currency1.target,
+      fee,
+    );
+    await factoryV3.createPool(currency0.target, currency1.target, fee);
 
     const pool = await hre.ethers.getContractAt("IUniswapV3Pool", poolAddress);
     await pool.initialize(Q96);
 
-    await token0.approve(nfpm.target, liquidityAmount);
-    await token1.approve(nfpm.target, liquidityAmount);
+    await currency0.approve(nfpm.target, liquidityAmount);
+    await currency1.approve(nfpm.target, liquidityAmount);
     const mintParams = {
-      token0: token0.target,
-      token1: token1.target,
+      token0: currency0.target,
+      token1: currency1.target,
       fee,
       tickLower: -887220,
       tickUpper: 887220,
@@ -161,15 +189,23 @@ describe("Robinhood Uniswap offline mock", function () {
     const mintResult = await nfpm.mint.staticCall(mintParams);
     await nfpm.mint(mintParams);
 
-    return { fee, mintParams, mintResult, pool, poolAddress };
+    return { currency0, currency1, fee, mintParams, mintResult, pool, poolAddress };
   }
 
-  async function addV2Liquidity(liquidityAmount = hre.ethers.parseEther("2")) {
-    await token0.approve(routerV2.target, liquidityAmount);
-    await token1.approve(routerV2.target, liquidityAmount);
+  async function mintV3Position(liquidityAmount = hre.ethers.parseEther("2")) {
+    return mintV3PositionFor(token0, token1, liquidityAmount);
+  }
+
+  async function addV2LiquidityFor(
+    firstToken,
+    secondToken,
+    liquidityAmount = hre.ethers.parseEther("2"),
+  ) {
+    await firstToken.approve(routerV2.target, liquidityAmount);
+    await secondToken.approve(routerV2.target, liquidityAmount);
     await routerV2.addLiquidity(
-      token0.target,
-      token1.target,
+      firstToken.target,
+      secondToken.target,
       liquidityAmount,
       liquidityAmount,
       0,
@@ -178,9 +214,13 @@ describe("Robinhood Uniswap offline mock", function () {
       DEADLINE,
     );
 
-    const pairAddress = await factoryV2.getPair(token0.target, token1.target);
+    const pairAddress = await factoryV2.getPair(firstToken.target, secondToken.target);
     const pair = await hre.ethers.getContractAt("IUniswapV2Pair", pairAddress);
     return { liquidityAmount, pair, pairAddress };
+  }
+
+  async function addV2Liquidity(liquidityAmount = hre.ethers.parseEther("2")) {
+    return addV2LiquidityFor(token0, token1, liquidityAmount);
   }
 
   async function approvePermit2Spender(token, spenderAddress, amount) {
@@ -240,13 +280,60 @@ describe("Robinhood Uniswap offline mock", function () {
     );
   }
 
-  function v4PoolKey() {
+  function encodeV4UniversalRouterMultihopSwap({
+    action,
+    exactCurrency,
+    path,
+    amount,
+    limit,
+    inputCurrency,
+    inputMaximum,
+    outputCurrency,
+    outputMinimum,
+  }) {
+    const tupleType =
+      "tuple(address exactCurrency,tuple(address intermediateCurrency,uint24 fee,int24 tickSpacing,address hooks,bytes hookData)[] path,uint256[] minHopPriceX36,uint128 amount,uint128 limit)";
+    const swapParams = hre.ethers.AbiCoder.defaultAbiCoder().encode(
+      [tupleType],
+      [[exactCurrency, path, [], amount, limit]],
+    );
+    const settleParams = hre.ethers.AbiCoder.defaultAbiCoder().encode(
+      ["address", "uint256"],
+      [inputCurrency, inputMaximum],
+    );
+    const takeParams = hre.ethers.AbiCoder.defaultAbiCoder().encode(
+      ["address", "uint256"],
+      [outputCurrency, outputMinimum],
+    );
+    const actions = `${action}${V4_ROUTER_ACTIONS.SETTLE_ALL.slice(2)}${V4_ROUTER_ACTIONS.TAKE_ALL.slice(2)}`;
+    return hre.ethers.AbiCoder.defaultAbiCoder().encode(
+      ["bytes", "bytes[]"],
+      [actions, [swapParams, settleParams, takeParams]],
+    );
+  }
+
+  function v4PoolKeyFor(firstToken, secondToken) {
+    const [currency0, currency1] = sortTokens(firstToken, secondToken);
     return {
-      currency0: token0.target,
-      currency1: token1.target,
+      currency0: currency0.target,
+      currency1: currency1.target,
       fee: 3000,
       tickSpacing: 60,
       hooks: hre.ethers.ZeroAddress,
+    };
+  }
+
+  function v4PoolKey() {
+    return v4PoolKeyFor(token0, token1);
+  }
+
+  function v4PathKey(intermediateCurrency) {
+    return {
+      intermediateCurrency,
+      fee: 3000,
+      tickSpacing: 60,
+      hooks: hre.ethers.ZeroAddress,
+      hookData: "0x",
     };
   }
 
@@ -261,19 +348,28 @@ describe("Robinhood Uniswap offline mock", function () {
     );
   }
 
-  async function initializeV4Pool() {
-    const key = v4PoolKey();
+  async function initializeV4PoolFor(firstToken, secondToken) {
+    const key = v4PoolKeyFor(firstToken, secondToken);
     const poolId = v4PoolId(key);
     await positionManagerV4.initializePool(key, Q96);
     return { key, poolId };
   }
 
-  async function mintV4Position(liquidityDelta = hre.ethers.parseEther("2")) {
-    const { key, poolId } = await initializeV4Pool();
+  async function initializeV4Pool() {
+    return initializeV4PoolFor(token0, token1);
+  }
+
+  async function mintV4PositionFor(
+    firstToken,
+    secondToken,
+    liquidityDelta = hre.ethers.parseEther("2"),
+  ) {
+    const [currency0, currency1] = sortTokens(firstToken, secondToken);
+    const { key, poolId } = await initializeV4PoolFor(firstToken, secondToken);
     const amount0Max = hre.ethers.parseEther("3");
     const amount1Max = hre.ethers.parseEther("3");
-    await approvePermit2Spender(token0, positionManagerV4.target, amount0Max);
-    await approvePermit2Spender(token1, positionManagerV4.target, amount1Max);
+    await approvePermit2Spender(currency0, positionManagerV4.target, amount0Max);
+    await approvePermit2Spender(currency1, positionManagerV4.target, amount1Max);
     const params = {
       tickLower: -887220,
       tickUpper: 887220,
@@ -316,6 +412,10 @@ describe("Robinhood Uniswap offline mock", function () {
     return { key, liquidityDelta, params, poolId, tokenId };
   }
 
+  async function mintV4Position(liquidityDelta = hre.ethers.parseEther("2")) {
+    return mintV4PositionFor(token0, token1, liquidityDelta);
+  }
+
   it("injects the pinned Robinhood runtime bytecode", async function () {
     for (const [name, address] of Object.entries(ADDRESSES)) {
       const code = await hre.ethers.provider.getCode(address);
@@ -326,6 +426,15 @@ describe("Robinhood Uniswap offline mock", function () {
   });
 
   describe("canonical Robinhood WETH", function () {
+    it("allows the fixture to be reinjected without calling initialize twice", async function () {
+      await deployUniswap();
+      expect(await weth.name()).to.equal("WETH");
+      expect(await weth.symbol()).to.equal("WETH");
+      expect(await weth.decimals()).to.equal(18);
+      expect(await weth.l2Gateway()).to.equal(WETH_L2_GATEWAY);
+      expect(await weth.l1Address()).to.equal(WETH_L1_ADDRESS);
+    });
+
     it("has clean initialized metadata and supports wrap/unwrap", async function () {
       expect(await weth.name()).to.equal("WETH");
       expect(await weth.symbol()).to.equal("WETH");
@@ -669,6 +778,90 @@ describe("Robinhood Uniswap offline mock", function () {
         quotedAmountIn,
       );
     });
+
+    it("matches an executed two-hop exact-input V4 route", async function () {
+      const routeToken = await deployRouteToken();
+      await mintV4PositionFor(token0, routeToken);
+      await mintV4PositionFor(routeToken, token1);
+      const amountIn = hre.ethers.parseEther("0.25");
+      const path = [
+        v4PathKey(routeToken.target),
+        v4PathKey(token1.target),
+      ];
+      const [quotedAmountOut, gasEstimate] = await quoterV4.quoteExactInput.staticCall({
+        exactCurrency: token0.target,
+        path,
+        exactAmount: amountIn,
+      });
+
+      expect(quotedAmountOut).to.be.gt(0);
+      expect(gasEstimate).to.be.gt(0);
+
+      await approveUniversalRouter(token0, amountIn);
+      const input = encodeV4UniversalRouterMultihopSwap({
+        action: V4_ROUTER_ACTIONS.SWAP_EXACT_IN,
+        exactCurrency: token0.target,
+        path,
+        amount: amountIn,
+        limit: quotedAmountOut,
+        inputCurrency: token0.target,
+        inputMaximum: amountIn,
+        outputCurrency: token1.target,
+        outputMinimum: quotedAmountOut,
+      });
+      const token0Before = await token0.balanceOf(admin.address);
+      const routeTokenBefore = await routeToken.balanceOf(admin.address);
+      const token1Before = await token1.balanceOf(admin.address);
+      await universalRouter.execute(UNIVERSAL_ROUTER_COMMANDS.V4_SWAP, [input], DEADLINE);
+
+      expect(await token0.balanceOf(admin.address)).to.equal(token0Before - amountIn);
+      expect(await routeToken.balanceOf(admin.address)).to.equal(routeTokenBefore);
+      expect((await token1.balanceOf(admin.address)) - token1Before).to.equal(
+        quotedAmountOut,
+      );
+    });
+
+    it("matches an executed two-hop exact-output V4 route", async function () {
+      const routeToken = await deployRouteToken();
+      await mintV4PositionFor(token0, routeToken);
+      await mintV4PositionFor(routeToken, token1);
+      const amountOut = hre.ethers.parseEther("0.1");
+      const reversePath = [
+        v4PathKey(token0.target),
+        v4PathKey(routeToken.target),
+      ];
+      const [quotedAmountIn, gasEstimate] = await quoterV4.quoteExactOutput.staticCall({
+        exactCurrency: token1.target,
+        path: reversePath,
+        exactAmount: amountOut,
+      });
+
+      expect(quotedAmountIn).to.be.gt(0);
+      expect(gasEstimate).to.be.gt(0);
+
+      await approveUniversalRouter(token0, quotedAmountIn);
+      const input = encodeV4UniversalRouterMultihopSwap({
+        action: V4_ROUTER_ACTIONS.SWAP_EXACT_OUT,
+        exactCurrency: token1.target,
+        path: reversePath,
+        amount: amountOut,
+        limit: quotedAmountIn,
+        inputCurrency: token0.target,
+        inputMaximum: quotedAmountIn,
+        outputCurrency: token1.target,
+        outputMinimum: amountOut,
+      });
+      const token0Before = await token0.balanceOf(admin.address);
+      const routeTokenBefore = await routeToken.balanceOf(admin.address);
+      const token1Before = await token1.balanceOf(admin.address);
+      await universalRouter.execute(UNIVERSAL_ROUTER_COMMANDS.V4_SWAP, [input], DEADLINE);
+
+      expect(token0Before - (await token0.balanceOf(admin.address))).to.equal(
+        quotedAmountIn,
+      );
+      expect(await routeToken.balanceOf(admin.address)).to.equal(routeTokenBefore);
+      expect((await token1.balanceOf(admin.address)) - token1Before).to.equal(amountOut);
+    });
   });
 
   describe("Uniswap V4 ReservesLens", function () {
@@ -955,6 +1148,61 @@ describe("Robinhood Uniswap offline mock", function () {
       expect(reserves.reserve1).to.equal(liquidityAmount - quotedAmounts[1]);
     });
 
+    it("executes quoted two-hop exact-input and exact-output routes", async function () {
+      const routeToken = await deployRouteToken();
+      await addV2LiquidityFor(token0, routeToken);
+      await addV2LiquidityFor(routeToken, token1);
+      const path = [token0.target, routeToken.target, token1.target];
+
+      const amountIn = hre.ethers.parseEther("0.25");
+      const exactInputQuote = await routerV2.getAmountsOut(amountIn, path);
+      await approveUniversalRouter(token0, amountIn);
+      const routeTokenBeforeExactInput = await routeToken.balanceOf(admin.address);
+      const token1BeforeExactInput = await token1.balanceOf(admin.address);
+      await universalRouter.execute(
+        UNIVERSAL_ROUTER_COMMANDS.V2_SWAP_EXACT_IN,
+        [
+          encodeV2Swap(
+            admin.address,
+            amountIn,
+            exactInputQuote[exactInputQuote.length - 1],
+            path,
+          ),
+        ],
+        DEADLINE,
+      );
+
+      expect(await routeToken.balanceOf(admin.address)).to.equal(
+        routeTokenBeforeExactInput,
+      );
+      expect((await token1.balanceOf(admin.address)) - token1BeforeExactInput).to.equal(
+        exactInputQuote[exactInputQuote.length - 1],
+      );
+
+      const amountOut = hre.ethers.parseEther("0.1");
+      const exactOutputQuote = await routerV2.getAmountsIn(amountOut, path);
+      const amountInMaximum = exactOutputQuote[0];
+      await approveUniversalRouter(token0, amountInMaximum);
+      const token0BeforeExactOutput = await token0.balanceOf(admin.address);
+      const routeTokenBeforeExactOutput = await routeToken.balanceOf(admin.address);
+      const token1BeforeExactOutput = await token1.balanceOf(admin.address);
+      await universalRouter.execute(
+        UNIVERSAL_ROUTER_COMMANDS.V2_SWAP_EXACT_OUT,
+        [encodeV2Swap(admin.address, amountOut, amountInMaximum, path)],
+        DEADLINE,
+      );
+
+      expect(token0BeforeExactOutput - (await token0.balanceOf(admin.address))).to.equal(
+        amountInMaximum,
+      );
+      expect(await routeToken.balanceOf(admin.address)).to.equal(
+        routeTokenBeforeExactOutput,
+      );
+      expect((await token1.balanceOf(admin.address)) - token1BeforeExactOutput).to.equal(
+        amountOut,
+      );
+    });
+
     it("burns LP tokens and removes liquidity through Router02", async function () {
       const liquidityAmount = hre.ethers.parseEther("2");
       await token0.approve(routerV2.target, liquidityAmount);
@@ -1116,6 +1364,81 @@ describe("Robinhood Uniswap offline mock", function () {
       );
       expect((await token1.balanceOf(admin.address)) - token1Before).to.equal(amountOut);
       expect((await pool.slot0()).sqrtPriceX96).to.equal(quotedSqrtPriceX96);
+    });
+
+    it("matches a QuoterV2 two-hop exact-input quote with Universal Router", async function () {
+      const routeToken = await deployRouteToken();
+      const firstHop = await mintV3PositionFor(token0, routeToken);
+      const secondHop = await mintV3PositionFor(routeToken, token1);
+      const amountIn = hre.ethers.parseEther("0.25");
+      const path = hre.ethers.solidityPacked(
+        ["address", "uint24", "address", "uint24", "address"],
+        [token0.target, firstHop.fee, routeToken.target, secondHop.fee, token1.target],
+      );
+      const [quotedAmountOut, sqrtPricesAfter, ticksCrossed, gasEstimate] =
+        await quoterV2.quoteExactInput.staticCall(path, amountIn);
+
+      expect(quotedAmountOut).to.be.gt(0);
+      expect(sqrtPricesAfter).to.have.length(2);
+      expect(ticksCrossed).to.have.length(2);
+      expect(gasEstimate).to.be.gt(0);
+
+      await approveUniversalRouter(token0, amountIn);
+      const input = encodeV3Swap(admin.address, amountIn, quotedAmountOut, path);
+      const routeTokenBefore = await routeToken.balanceOf(admin.address);
+      const token1Before = await token1.balanceOf(admin.address);
+      await universalRouter.execute(
+        UNIVERSAL_ROUTER_COMMANDS.V3_SWAP_EXACT_IN,
+        [input],
+        DEADLINE,
+      );
+
+      expect(await routeToken.balanceOf(admin.address)).to.equal(routeTokenBefore);
+      expect((await token1.balanceOf(admin.address)) - token1Before).to.equal(
+        quotedAmountOut,
+      );
+      expect((await firstHop.pool.slot0()).sqrtPriceX96).to.equal(sqrtPricesAfter[0]);
+      expect((await secondHop.pool.slot0()).sqrtPriceX96).to.equal(sqrtPricesAfter[1]);
+    });
+
+    it("matches a QuoterV2 two-hop exact-output quote with Universal Router", async function () {
+      const routeToken = await deployRouteToken();
+      const firstHop = await mintV3PositionFor(token0, routeToken);
+      const secondHop = await mintV3PositionFor(routeToken, token1);
+      const amountOut = hre.ethers.parseEther("0.1");
+      const reversePath = hre.ethers.solidityPacked(
+        ["address", "uint24", "address", "uint24", "address"],
+        [token1.target, secondHop.fee, routeToken.target, firstHop.fee, token0.target],
+      );
+      const [quotedAmountIn, sqrtPricesAfter, ticksCrossed, gasEstimate] =
+        await quoterV2.quoteExactOutput.staticCall(reversePath, amountOut);
+
+      expect(quotedAmountIn).to.be.gt(0);
+      expect(sqrtPricesAfter).to.have.length(2);
+      expect(ticksCrossed).to.have.length(2);
+      expect(gasEstimate).to.be.gt(0);
+
+      await approveUniversalRouter(token0, quotedAmountIn);
+      const input = encodeV3Swap(
+        admin.address,
+        amountOut,
+        quotedAmountIn,
+        reversePath,
+      );
+      const token0Before = await token0.balanceOf(admin.address);
+      const routeTokenBefore = await routeToken.balanceOf(admin.address);
+      const token1Before = await token1.balanceOf(admin.address);
+      await universalRouter.execute(
+        UNIVERSAL_ROUTER_COMMANDS.V3_SWAP_EXACT_OUT,
+        [input],
+        DEADLINE,
+      );
+
+      expect(token0Before - (await token0.balanceOf(admin.address))).to.equal(
+        quotedAmountIn,
+      );
+      expect(await routeToken.balanceOf(admin.address)).to.equal(routeTokenBefore);
+      expect((await token1.balanceOf(admin.address)) - token1Before).to.equal(amountOut);
     });
 
     it("creates and initializes a pool, mints an NFT position and swaps", async function () {

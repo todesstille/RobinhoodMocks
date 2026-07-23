@@ -21,6 +21,24 @@ interface IQuoterV2 {
     function factory() external view returns (address);
     function WETH9() external view returns (address);
 
+    function quoteExactInput(bytes calldata path, uint256 amountIn)
+        external
+        returns (
+            uint256 amountOut,
+            uint160[] memory sqrtPriceX96AfterList,
+            uint32[] memory initializedTicksCrossedList,
+            uint256 gasEstimate
+        );
+
+    function quoteExactOutput(bytes calldata path, uint256 amountOut)
+        external
+        returns (
+            uint256 amountIn,
+            uint160[] memory sqrtPriceX96AfterList,
+            uint32[] memory initializedTicksCrossedList,
+            uint256 gasEstimate
+        );
+
     function quoteExactInputSingle(QuoteExactInputSingleParams calldata params)
         external
         returns (

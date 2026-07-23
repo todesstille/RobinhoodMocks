@@ -33,6 +33,8 @@ V4 exact-input and exact-output quotes are checked against the corresponding
 executed swaps.
 V3 QuoterV2 quotes are likewise checked against executed swaps, and ReservesLens
 is validated against locally created V4 liquidity before and after a swap.
+Two-hop exact-input and exact-output routes are covered for V2, V3, and V4,
+including production Universal Router execution through an intermediate token.
 
 ## Usage
 

@@ -137,12 +137,34 @@ async function deployUniswap() {
   );
   await setStorage(ADDRESSES.uniswapV4PositionManager, word(8), word(1));
 
-  // Initialize a clean canonical Robinhood WETH proxy without importing any
-  // production balances, allowances, or total supply.
-  const weth = await hre.ethers.getContractAt("IWETH", ADDRESSES.weth);
-  await (
-    await weth.initialize("WETH", "WETH", 18, WETH_L2_GATEWAY, WETH_L1_ADDRESS)
-  ).wait();
+  // Recreate aeWETH initializer state directly. This keeps deployUniswap()
+  // idempotent and avoids sending initialize() through the injected proxy.
+  // Balances (slot 51), allowances (slot 52), nonces and total supply (slot 53)
+  // remain clean.
+  await setStorage(ADDRESSES.weth, word(0), word(1));
+  await setStorage(
+    ADDRESSES.weth,
+    word(54),
+    "0x5745544800000000000000000000000000000000000000000000000000000008",
+  );
+  await setStorage(
+    ADDRESSES.weth,
+    word(55),
+    "0x5745544800000000000000000000000000000000000000000000000000000008",
+  );
+  await setStorage(ADDRESSES.weth, word(56), word(18));
+  await setStorage(
+    ADDRESSES.weth,
+    word(101),
+    keccak256(hre.ethers.toUtf8Bytes("WETH")),
+  );
+  await setStorage(
+    ADDRESSES.weth,
+    word(102),
+    keccak256(hre.ethers.toUtf8Bytes("1")),
+  );
+  await setStorage(ADDRESSES.weth, word(204), addressWord(WETH_L2_GATEWAY));
+  await setStorage(ADDRESSES.weth, word(205), addressWord(WETH_L1_ADDRESS));
 }
 
 module.exports = {

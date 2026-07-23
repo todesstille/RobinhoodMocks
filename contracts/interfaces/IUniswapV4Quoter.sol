@@ -17,6 +17,20 @@ interface IUniswapV4Quoter {
         bytes hookData;
     }
 
+    struct PathKey {
+        address intermediateCurrency;
+        uint24 fee;
+        int24 tickSpacing;
+        address hooks;
+        bytes hookData;
+    }
+
+    struct QuoteExactParams {
+        address exactCurrency;
+        PathKey[] path;
+        uint128 exactAmount;
+    }
+
     function poolManager() external view returns (address);
 
     function quoteExactInputSingle(QuoteExactSingleParams calldata params)
@@ -24,6 +38,14 @@ interface IUniswapV4Quoter {
         returns (uint256 amountOut, uint256 gasEstimate);
 
     function quoteExactOutputSingle(QuoteExactSingleParams calldata params)
+        external
+        returns (uint256 amountIn, uint256 gasEstimate);
+
+    function quoteExactInput(QuoteExactParams calldata params)
+        external
+        returns (uint256 amountOut, uint256 gasEstimate);
+
+    function quoteExactOutput(QuoteExactParams calldata params)
         external
         returns (uint256 amountIn, uint256 gasEstimate);
 }
